@@ -200,6 +200,200 @@ def port_call_arrived(port_call_id: str | int) -> tuple[bool, str]:
     return entity_matches_status("port_call", port_call_id, ["已确认"])
 
 
+def _parse_day(value: Any):
+    """宽松解析日期（YYYY-MM-DD），失败返回 None。"""
+    from datetime import date as date_type
+
+    try:
+        return date_type.fromisoformat(str(value).strip()[:10])
+    except (ValueError, TypeError):
+        return None
+
+
+def same_port_call_index(voyage_id: str | int, port_name: str) -> int:
+    """返回指定航次在该港口的挂靠次数（即最新一次同港停靠的站次序号，1 起）。
+
+    同港二次经停时，仅按航次+港口无法区分是哪一次停靠，
+    因此靠港申报凭证必须显式登记站次，由本函数核对实际挂靠顺序；
+    该港口没有挂靠记录时返回 0。
+    """
+    calls = [
+        row for row in store.rows("port_call")
+        if str(row.get("航次编号", "")) == str(voyage_id)
+        and str(row.get("挂靠港口", "")).strip() == str(port_name).strip()
+    ]
+    return len(calls)
+
+
+def find_port_call(voyage_id: str | int, port_name: str, call_index: int) -> dict[str, Any] | None:
+    """按航次、港口、同港站次定位具体一次挂靠记录。"""
+    calls = [
+        row for row in store.rows("port_call")
+        if str(row.get("航次编号", "")) == str(voyage_id)
+        and str(row.get("挂靠港口", "")).strip() == str(port_name).strip()
+    ]
+    calls.sort(key=lambda r: int(r.get("id", 0)))
+    if call_index < 1 or call_index > len(calls):
+        return None
+    return calls[call_index - 1]
+
+
+def call_permit_validity_check(
+    voyage_id: str | int,
+    port_name: str,
+    call_index: int,
+    valid_from: Any,
+    valid_to: Any,
+) -> tuple[bool, str]:
+    """靠港申报凭证校验：航次/挂靠站次真实存在，且授权区间覆盖该站实际到港。
+
+    - 按航线修订后的挂靠顺序核对站次，解决同港二次经停无法判定本次停靠的问题；
+    - 有效期区间必须包含该站实际到港（缺失实际到港时回退用预计到港）；
+    - 晚到更正导致实际到港落在区间外时拦截，提示等待航线更新或补足到港证据。
+    """
+    if not voyage_id:
+        return False, "航次编号不能为空"
+    voyage = require_entity("voyage", voyage_id)
+    if voyage is None:
+        return False, f"航次 {voyage_id} 不存在"
+
+    try:
+        index = int(call_index)
+    except (ValueError, TypeError):
+        return False, f"挂靠站次「{call_index}」不是有效序号"
+    if index < 1:
+        return False, "挂靠站次必须从 1 开始"
+
+    call = find_port_call(voyage_id, port_name, index)
+    if call is None:
+        total = sum(
+            1 for row in store.rows("port_call")
+            if str(row.get("航次编号", "")) == str(voyage_id)
+            and str(row.get("挂靠港口", "")).strip() == str(port_name).strip()
+        )
+        return False, (
+            f"航次 {voyage_id} 在 {port_name} 只有 {total} 次挂靠，"
+            f"不能登记第 {index} 站靠港申报凭证"
+        )
+
+    start = _parse_day(valid_from)
+    end = _parse_day(valid_to)
+    if start is None or end is None:
+        return False, "凭证有效期起止日期格式应为 YYYY-MM-DD"
+    if start > end:
+        return False, f"凭证有效期起 {valid_from} 晚于止 {valid_to}，授权区间无效"
+
+    arrival_raw = call.get("实际到港") or call.get("预计到港")
+    arrival = _parse_day(arrival_raw)
+    if arrival is None:
+        return False, f"挂靠记录 {call.get('id')} 缺少可核对的到港时间"
+    if not (start <= arrival <= end):
+        return False, (
+            f"第 {index} 站实际到港 {arrival_raw} 不在授权区间 "
+            f"{valid_from} 至 {valid_to} 内（晚到更正冲突），"
+            "需等待航线更新或补足到港证据后再提交"
+        )
+    return True, ""
+
+
+def resolve_call_permit(permit_ref: str | int) -> dict[str, Any] | None:
+    """按数字 id 或可读凭证编号（PERM-xxxx）定位靠港申报凭证。"""
+    permit = require_entity("call_permit", permit_ref)
+    if permit is not None:
+        return permit
+    ref = str(permit_ref).strip()
+    for row in store.rows("call_permit"):
+        if str(row.get("凭证编号", "")).strip() == ref:
+            return row
+    return None
+
+
+def permit_already_consumed(permit_id: str | int, exclude_clearance_id: str | int | None = None) -> bool:
+    """一份审核通过的靠港申报凭证不能用于两次经停：已被审核通过的申报占用即视为已用。
+
+    申报中登记的可能是数字 id 或可读凭证编号，统一解析回凭证记录后再比对。
+    """
+    target = resolve_call_permit(permit_id)
+    target_id = int(target["id"]) if target is not None else str(permit_id).strip()
+    for clearance in store.rows("clearance"):
+        ref = str(clearance.get("靠港凭证编号", "")).strip()
+        if not ref:
+            continue
+        if exclude_clearance_id is not None and str(clearance.get("id")) == str(exclude_clearance_id):
+            continue
+        if clearance.get("status") != "审核通过":
+            continue
+        referenced = resolve_call_permit(ref)
+        referenced_id = int(referenced["id"]) if referenced is not None else ref
+        if referenced_id == target_id:
+            return True
+    return False
+
+
+def permit_bind_match(permit: dict[str, Any], clearance: dict[str, Any]) -> tuple[bool, str]:
+    """核对凭证授权的航次/港口/站次与申报、实际挂靠三者一致。"""
+    voyage_id = clearance.get("航次编号", "")
+    port_name = clearance.get("申报港口", "")
+    if str(permit.get("航次编号", "")) != str(voyage_id):
+        return False, f"凭证航次 {permit.get('航次编号')} 与申报航次 {voyage_id} 不一致"
+    if str(permit.get("申报港口", "")).strip() != str(port_name).strip():
+        return False, f"凭证授权港口 {permit.get('申报港口')} 与申报港口 {port_name} 不一致"
+
+    call = find_port_call(voyage_id, port_name, int(permit.get("挂靠站次", 0) or 0))
+    if call is None:
+        return False, "凭证登记的挂靠站次在当前航线中不存在，需等待航线更新"
+    if str(call.get("挂靠港口", "")).strip() != str(port_name).strip():
+        return False, "凭证站次对应的实际挂靠港口与申报港口不符"
+
+    ok, msg = call_permit_validity_check(
+        voyage_id,
+        port_name,
+        int(permit.get("挂靠站次", 0) or 0),
+        permit.get("有效期起"),
+        permit.get("有效期止"),
+    )
+    if not ok:
+        return False, msg
+    return True, ""
+
+
+def clearance_permit_review(clearance_id: str | int) -> tuple[bool, str]:
+    """通关申报审核流水线：关联靠港申报凭证，再校验实际停靠与可办理授权区间。
+
+    规则：
+    1. 申报必须关联一份靠港申报凭证；未关联的同港申报退回代理补证；
+    2. 凭证须已审核通过且在有效期区间内覆盖该站实际到港；
+    3. 一份审核凭证只能办理一次经停，已被其他审核通过申报占用即拒绝。
+    """
+    clearance = require_entity("clearance", clearance_id)
+    if clearance is None:
+        return False, f"通关申报 {clearance_id} 不存在"
+
+    permit_id = clearance.get("靠港凭证编号", "")
+    if not str(permit_id).strip():
+        return False, "申报未关联靠港申报凭证，无法判定本次停靠站次，请由代理补证后再交"
+
+    permit = resolve_call_permit(permit_id)
+    if permit is None:
+        return False, f"靠港申报凭证 {permit_id} 不存在，请补证后重新提交"
+    if permit.get("status") != "审核通过":
+        return False, (
+            f"靠港申报凭证 {permit_id} 当前状态为「{permit.get('status')}」，"
+            "须审核通过后才能办理通关"
+        )
+
+    ok, msg = permit_bind_match(permit, clearance)
+    if not ok:
+        return False, msg
+
+    if permit_already_consumed(permit["id"], exclude_clearance_id=clearance_id):
+        return False, (
+            f"靠港申报凭证 {permit.get('凭证编号') or permit_id} 已用于另一次同港经停的申报，"
+            "一份审核凭证不能用于两次经停，请提交新的靠港申报凭证"
+        )
+    return True, ""
+
+
 def clearance_approved_required(voyage_id: str | int) -> tuple[bool, str]:
     """航次有通关申报且审核通过才能允许装卸。"""
     for clearance_row in store.rows("clearance"):
@@ -320,8 +514,15 @@ CROSS_CHAINS = {
         "affected_voyages": weather_affects_voyage,
     },
     "port_call_to_clearance": {
-        "description": "港口挂靠到达→港口代理发起通关申报→审核通过后允许装卸",
+        "description": "港口挂靠到达→靠港申报凭证按站次授权→港口代理发起通关申报→审核通过后允许装卸",
         "checks": [port_call_arrived],
+        "permit_review": clearance_permit_review,
+    },
+    "call_permit_to_clearance": {
+        "description": "靠港申报凭证→按航线修订核对同港站次→有效期覆盖实际到港→一凭证只办一次经停",
+        "validity_check": call_permit_validity_check,
+        "consume_check": permit_already_consumed,
+        "review_check": clearance_permit_review,
     },
     "cargo_to_manifest": {
         "description": "全部货物装载→编制舱单→汇总件数和吨位",

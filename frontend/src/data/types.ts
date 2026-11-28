@@ -18,6 +18,8 @@ export type ModuleMeta = {
   actions: string[]
   actionTargets: Record<string, string>
   metrics: string[]
+  /** 登记表单中允许留空的字段（如系统自动生成或允许补证后再交的字段）。 */
+  optionalFields?: string[]
 }
 
 export type PageResult = {
